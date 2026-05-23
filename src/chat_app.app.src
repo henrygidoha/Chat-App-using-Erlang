@@ -1,0 +1,11 @@
+{application, chat_app,
+ [
+  {description,  "ErlChat - A concurrent chat server built with Erlang/OTP"},
+  {vsn,          "1.0.0"},
+  {registered,   [chat_sup, chat_room_manager, chat_server]},
+  {mod,          {chat_app, []}},
+  {applications, [kernel, stdlib]},
+  {env,          [{port, 4000}]},
+  {licenses,     ["MIT"]},
+  {links,        []}
+ ]}.
