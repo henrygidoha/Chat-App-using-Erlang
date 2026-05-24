@@ -1,121 +1,154 @@
-# 🐰 ErlChat — Chat Server bằng Erlang/OTP
+# ErlChat — Concurrent TCP Chat Server
 
-> Một chat server concurrent đơn giản, được xây dựng thuần bằng Erlang/OTP.  
-> Dự án demo các khái niệm backend cơ bản: concurrency, fault-tolerance, TCP networking, state management.
+> Real-time chat server xây dựng thuần bằng **Erlang/OTP**, không dùng external dependency.  
+> Hỗ trợ multiple rooms, nhiều users đồng thời, và tự động xử lý khi client mất kết nối đột ngột.
 
 ---
 
-## 📁 Cấu trúc project
+## Cấu trúc project
 
 ```
 erlchat/
 ├── src/
-│   ├── chat_app.erl           # OTP Application behaviour
-│   ├── chat_sup.erl           # Supervisor - quản lý worker processes
-│   ├── chat_room_manager.erl  # gen_server - state & business logic
-│   ├── chat_server.erl        # TCP listener - nhận kết nối mới
-│   ├── chat_client.erl        # Client handler - xử lý từng user
-│   └── chat_app.app.src       # OTP app metadata
-├── rebar.config               # Build tool config
+│   ├── chat_app.erl            # Application behaviour — entry point
+│   ├── chat_sup.erl            # Supervisor — tự restart process khi crash
+│   ├── chat_room_manager.erl   # gen_server — quản lý toàn bộ state (rooms, users)
+│   ├── chat_server.erl         # gen_server — TCP listener, nhận connection mới
+│   ├── chat_client.erl         # Process riêng cho mỗi client TCP
+│   └── chat_app.app.src        # OTP application metadata
+├── rebar.config
 └── Makefile
 ```
 
 ---
 
-## ⚙️ Cách hoạt động
-
-### Kiến trúc tổng quan
+## Kiến trúc
 
 ```
-                    ┌─────────────────────────────────────┐
-                    │          OTP Supervision Tree        │
-                    │                                      │
-                    │           chat_sup                   │
-                    │          (Supervisor)                 │
-                    │         /           \                │
-                    │  chat_room_manager  chat_server      │
-                    │   (gen_server)      (gen_server)     │
-                    └─────────────────────────────────────┘
-                                              │
-                                    accept_loop (spawned)
-                                              │
-                         ┌────────────────────────────────┐
-                         │  Client A    Client B  Client C │
-                         │  (process)  (process) (process) │
-                         └────────────────────────────────┘
-```
-
-### Flow khi một user kết nối
-
-```
-User (telnet) ──TCP connect──▶ chat_server
-                                    │ gen_tcp:accept()
-                                    ▼
-                              chat_client:start(Sock)
-                                    │ spawn process
-                                    ▼
-                         [Client Process chạy loop]
+                ┌────────────────────────────────────────┐
+                │          OTP Supervision Tree           │
+                │                                         │
+                │              chat_sup                   │
+                │            (Supervisor)                  │
+                │           /            \                │
+                │  chat_room_manager   chat_server        │
+                │    (gen_server)      (gen_server)       │
+                │    Giữ state         Mở port TCP 4000   │
+                └────────────────────────────────────────┘
                                     │
-                User gõ: SET_NAME Alice
-                                    │ dispatch/2 pattern match
-                User gõ: JOIN general
-                                    │ chat_room_manager:join/3
-                                    ▼
-                         [RoomManager cập nhật State]
-                         State: #{"general" => [{PidA, "Alice"}]}
+                       Mỗi client kết nối vào:
+                       spawn(chat_client, start, [Socket])
                                     │
-                User gõ: MSG Hello!
-                                    │ chat_room_manager:broadcast/4
-                                    ▼
-                    [RoomManager gửi {msg, ...} tới mọi client khác]
-                    Client B nhận {msg, "[#general] Alice: Hello!\n"}
+                  ┌─────────────────────────────────────┐
+                  │  Process A    Process B    Process C  │
+                  │  (Alice)      (Bob)        (Carol)    │
+                  └─────────────────────────────────────┘
 ```
 
-### Tại sao Erlang phù hợp cho chat app?
-
-| Vấn đề | Giải pháp của Erlang |
-|--------|---------------------|
-| 1000 users cùng lúc | Mỗi user = 1 lightweight process (~2KB RAM) |
-| User disconnect đột ngột | `erlang:monitor/2` + `'DOWN'` message tự động |
-| Race condition khi update state | gen_server xử lý tuần tự, 1 message tại 1 thời điểm |
-| Server crash không ảnh hưởng user | Supervisor tự restart worker bị lỗi |
-| Hot reload code | OTP hỗ trợ `code:load_file/1` không cần restart |
+**Lưu ý:** `chat_client` process không nằm trong supervision tree — chúng là plain spawned process, vòng đời gắn với TCP connection. Chỉ `chat_room_manager` và `chat_server` được supervisor giám sát và tự động restart khi crash.
 
 ---
 
-## 🔌 Protocol
+## Flow hoạt động
 
-Protocol text-based đơn giản (mỗi lệnh một dòng, kết thúc bằng `\n`):
-
-| Lệnh | Mô tả | Ví dụ |
-|------|-------|-------|
-| `SET_NAME <name>` | Đặt username | `SET_NAME Alice` |
-| `JOIN <room>` | Vào phòng chat | `JOIN general` |
-| `MSG <text>` | Gửi tin nhắn | `MSG Hello everyone!` |
-| `LIST` | Liệt kê phòng đang có | `LIST` |
-| `USERS` | Liệt kê người trong phòng | `USERS` |
-| `LEAVE` | Rời phòng hiện tại | `LEAVE` |
-| `QUIT` | Ngắt kết nối | `QUIT` |
+```
+User kết nối (telnet)
+        │
+        ▼
+  chat_server nhận qua gen_tcp:accept()
+        │
+        ▼
+  spawn(chat_client, start, [Socket])  ← process mới, độc lập
+        │
+  User gõ: SET_NAME Alice
+        │──── lưu vào state local của process ────▶ {name: "Alice"}
+        │
+  User gõ: JOIN general
+        │──── gen_server:call(chat_room_manager, {join, "general", Pid, "Alice"})
+        │
+        ▼
+  chat_room_manager cập nhật state:
+  #{"general" => [{PidA, "Alice"}]}
+        │
+  User gõ: MSG Hello!
+        │──── gen_server:cast(chat_room_manager, {broadcast, "general", "Alice", "Hello!"})
+        │
+        ▼
+  chat_room_manager duyệt qua tất cả Pid trong room
+  Gửi tới mỗi process: PidB ! {msg, "[#general] Alice: Hello!\n"}
+        │
+        ▼
+  chat_client của Bob nhận message, forward xuống socket
+  Bob thấy trong terminal: [#general] Alice: Hello!
+```
 
 ---
 
-## 🚀 Cách chạy
+## Protocol
+
+Giao tiếp qua raw TCP, text-based, mỗi lệnh một dòng kết thúc bằng `\n`:
+
+| Lệnh | Mô tả |
+|------|-------|
+| `SET_NAME <name>` | Đặt username — **bắt buộc trước khi làm gì khác** |
+| `JOIN <room>` | Vào phòng chat |
+| `MSG <text>` | Gửi tin nhắn vào phòng đang đứng |
+| `LIST` | Xem danh sách tất cả phòng |
+| `USERS` | Xem danh sách người trong phòng hiện tại |
+| `LEAVE` | Rời phòng hiện tại, vẫn giữ kết nối TCP |
+| `QUIT` | Ngắt kết nối hoàn toàn |
+
+---
+
+## Cách chạy
 
 ### Yêu cầu
-- Erlang/OTP 24+ (`apt install erlang` hoặc [erlang.org](https://erlang.org))
-- rebar3 ([rebar3.org](https://rebar3.org))
 
-### Chạy development
+- Erlang/OTP 24+ — cài bằng `apt install erlang` hoặc tải tại [erlang.org](https://erlang.org)
+- rebar3 — tải tại [rebar3.org](https://rebar3.org)
 
-```bash
-# Build và vào interactive shell
-make shell
+### rebar.config
 
-# Hoặc thủ công
-rebar3 shell
+```erlang
+{erl_opts, [debug_info]}.
+
+%% Không cần external dependency — TCP và OTP có sẵn trong Erlang
+{deps, []}.
+
+{shell, [{apps, [chat_app]}]}.
+
+{relx, [
+    {release, {erlchat, "1.0.0"}, [chat_app]},
+    {mode, dev}
+]}.
 ```
 
-Bạn sẽ thấy:
+### Makefile
+
+```makefile
+.PHONY: shell build release clean
+
+shell:
+	rebar3 shell
+
+build:
+	rebar3 compile
+
+release:
+	rebar3 release
+
+clean:
+	rebar3 clean
+```
+
+### Chạy local
+
+```bash
+git clone https://github.com/yourname/erlchat && cd erlchat
+make shell
+```
+
+Output:
 ```
 [App] Starting ErlChat...
 [Supervisor] Starting supervision tree...
@@ -123,39 +156,51 @@ Bạn sẽ thấy:
 [Server] Listening on port 4000. Connect: telnet localhost 4000
 ```
 
-### Kết nối thử (mở terminal mới)
+### Kết nối thử
 
 ```bash
-# Terminal 1 - User Alice
+# Terminal 2
 telnet localhost 4000
 
-# Terminal 2 - User Bob
+# Terminal 3
 telnet localhost 4000
 ```
 
-### Demo session
-
 ```
-# Alice:
+# Terminal 2 — Alice
 SET_NAME Alice
-JOIN general
-MSG Hello Bob!
+> OK, name set to Alice
 
-# Bob:
+JOIN general
+> Joined room #general
+
+MSG Hello everyone!
+> [#general] Alice: Hello everyone!
+
+# Terminal 3 — Bob
 SET_NAME Bob
 JOIN general
-# Bob thấy: "[#general] Alice: Hello Bob!"
-MSG Hi Alice! This is Erlang! 🎉
+> Joined room #general
+> [System] Alice is in this room
+
+MSG Hi Alice!
+> [#general] Bob: Hi Alice!
+
+# Alice thấy ngay trong terminal:
+> [#general] Bob: Hi Alice!
 ```
 
-### Build production release
+### Deploy production
 
 ```bash
-# Tạo release (binary có thể chạy độc lập)
+# Build release — binary tự chứa Erlang runtime, không cần cài OTP trên server
 rebar3 release
 
-# Chạy
-./_build/default/rel/erlchat/bin/erlchat start
+# Chạy dạng daemon
+./_build/default/rel/erlchat/bin/erlchat daemon
+
+# Xem log
+tail -f ./_build/default/rel/erlchat/log/erlang.log.1
 
 # Dừng
 ./_build/default/rel/erlchat/bin/erlchat stop
@@ -163,99 +208,78 @@ rebar3 release
 
 ---
 
-## 🧠 Concepts Được Demo Trong Project
+## Các concept OTP được áp dụng
 
-### 1. OTP Behaviours
-- **`application`** — vòng đời app (start/stop)
-- **`supervisor`** — giám sát và restart processes tự động
-- **`gen_server`** — server process với state management an toàn
+### Application & Supervisor
 
-### 2. Concurrency Model
 ```erlang
-%% Erlang không dùng thread hay mutex
-%% Mỗi process có mailbox riêng, giao tiếp qua message passing
+%% chat_sup.erl
+init([]) ->
+    SupFlags = #{
+        strategy  => one_for_one,  %% crash độc lập, restart độc lập
+        intensity => 5,
+        period    => 10
+    },
+    Children = [
+        #{id => chat_room_manager, start => {chat_room_manager, start_link, []}},
+        #{id => chat_server,       start => {chat_server, start_link, []}}
+    ],
+    {ok, {SupFlags, Children}}.
+```
 
-PidA ! {msg, "Hello"}   %% gửi message tới PidA (non-blocking)
+### gen_server giữ state thread-safe
 
-receive                   %% PidA nhận và xử lý
-    {msg, Text} -> ...
+```erlang
+%% Không cần mutex — gen_server xử lý tuần tự từng message
+handle_cast({broadcast, Room, Sender, Text}, State) ->
+    #{rooms := Rooms} = State,
+    Pids = maps:get(Room, Rooms, []),
+    Msg  = io_lib:format("[#~s] ~s: ~s~n", [Room, Sender, Text]),
+    [Pid ! {msg, Msg} || {Pid, _} <- Pids],
+    {noreply, State}.
+```
+
+### Message passing — Actor Model
+
+```erlang
+%% Không dùng shared memory, không dùng lock
+%% Mỗi process giao tiếp qua mailbox
+
+PidB ! {msg, "[#general] Alice: Hello!\n"}   %% gửi, non-blocking
+
+%% Bên nhận (chat_client của Bob):
+receive
+    {msg, Text} -> gen_tcp:send(Socket, Text)
 end
 ```
 
-### 3. Pattern Matching
-```erlang
-%% Thay vì if/else, dùng pattern matching
-dispatch("JOIN " ++ Room, State) -> ...;   %% khớp "JOIN general"
-dispatch("MSG " ++ Text, State)  -> ...;   %% khớp "MSG hello"
-dispatch(Unknown, State)         -> ...;   %% fallthrough
-```
+### Process monitoring — tự động cleanup
 
-### 4. Process Monitoring
 ```erlang
-%% Theo dõi lifecycle của client process
+%% chat_room_manager theo dõi mỗi client process
 erlang:monitor(process, ClientPid),
 
-%% Khi client crash hoặc disconnect:
+%% Khi client disconnect hoặc crash → nhận tín hiệu tự động
 handle_info({'DOWN', _Ref, process, Pid, _Reason}, State) ->
-    %% tự động cleanup, xóa khỏi room
+    NewState = remove_from_all_rooms(Pid, State),
+    {noreply, NewState}.
 ```
 
-### 5. Fault Tolerance
+### TCP Networking
+
 ```erlang
-%% Nếu chat_room_manager crash → supervisor restart nó ngay lập tức
-%% Các client không bị ảnh hưởng, server không down
-SupFlags = #{strategy => one_for_one, intensity => 5, period => 10}
-```
+%% Mở port
+{ok, LSock} = gen_tcp:listen(4000, [
+    {packet, line},    %% tự tách theo ký tự \n
+    {active, false},   %% chủ động gọi recv, không bị flooding
+    {reuseaddr, true}  %% tái dùng port ngay sau khi restart
+]),
 
-### 6. TCP Networking
-```erlang
-%% Server lắng nghe
-{ok, LSock} = gen_tcp:listen(4000, [{packet, line}, {active, false}]),
-
-%% Accept client
-{ok, Sock} = gen_tcp:accept(LSock),
-
-%% Non-blocking receive dùng active mode
-inet:setopts(Sock, [{active, once}]),
-receive
-    {tcp, Sock, Data} -> handle(Data)
-end
+%% Accept và xử lý song song
+loop(LSock) ->
+    {ok, Sock} = gen_tcp:accept(LSock),
+    spawn(chat_client, start, [Sock]),
+    loop(LSock).       %% tiếp tục chờ connection tiếp theo
 ```
 
 ---
-
-## 📝 Ghi vào CV (Backend Intern)
-
-### Mô tả project ngắn gọn:
-
-> **ErlChat** — Concurrent TCP Chat Server | Erlang/OTP  
-> Xây dựng chat server real-time hỗ trợ multiple rooms và users, sử dụng Erlang/OTP.
-
-### Bullet points cho CV:
-
-- Thiết kế **kiến trúc phân tán** với OTP supervision tree (Application → Supervisor → Workers)
-- Implement **concurrent client handling**: mỗi TCP connection chạy trong Erlang lightweight process (~2KB RAM), có thể scale tới hàng nghìn connections
-- Sử dụng **gen_server behaviour** để quản lý shared state (rooms, users) thread-safe, không cần mutex hay lock
-- Xây dựng **TCP server** với acceptor loop pattern, hỗ trợ graceful disconnect và auto-cleanup qua process monitoring
-- Áp dụng **fault-tolerance**: supervisor tự động restart crashed workers, đảm bảo service availability
-- Thiết kế **text-based protocol** đơn giản cho client-server communication qua raw TCP
-
-### Tags kỹ năng:
-`Erlang` `OTP` `TCP/IP` `Concurrency` `Actor Model` `Distributed Systems` `Fault Tolerance` `gen_server` `Supervisor`
-
----
-
-## 🔮 Hướng mở rộng (nếu muốn nâng cấp)
-
-| Feature | Cách implement |
-|---------|---------------|
-| WebSocket | Thêm `cowboy` library thay TCP raw |
-| Persistent messages | Tích hợp `mnesia` (built-in DB của Erlang) |
-| Authentication | Thêm bước verify token trong `chat_client` |
-| Rate limiting | Dùng ETS table đếm message/giây per user |
-| Distributed nodes | `net_adm:ping(Node)` để cluster nhiều server |
-| REST API | Thêm `cowboy` HTTP handler |
-
----
-
-*Built with ❤️ and Erlang/OTP — "Let it crash" philosophy*
